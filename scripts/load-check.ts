@@ -42,19 +42,31 @@ try {
         },
       },
     },
-    ui: { slot: ({ render }: { render: unknown }) => renders.push(render), toast: { show() {} } },
+    ui: { slot: ({ render }: { render: unknown }) => { renders.push(render); return () => {} }, toast: { show() {} } },
     keymap: { layer() {} },
-    theme: { text: { muted: "gray" } },
+    theme: { text: { base: "white", muted: "gray", action: { primary: { base: "blue" }, destructive: { base: "red" } } } },
   }
 
   const dispose = plugin.setup(ctx)
   await new Promise((resolve) => setTimeout(resolve, 50))
 
-  if (renders.length !== 2) throw new Error(`expected 2 status slots, got ${renders.length}`)
+  if (renders.length !== 3) throw new Error(`expected 3 slots (sidebar + 2 status), got ${renders.length}`)
   if (state.mode !== "ok") throw new Error(`expected mode ok, got ${state.mode}`)
   if (state.windows.length !== 3) throw new Error("windows were not populated from the envelope")
   const percents = state.windows.map((w: { percent: number }) => w.percent).join(",")
   if (percents !== "4,42,21") throw new Error(`unexpected percents: ${percents}`)
+
+  // the sidebar render is the first registered slot; it must draw the bars
+  const sidebar = renders[0] as () => unknown
+  const flatten = (n: any): string => {
+    if (n == null) return ""
+    if (typeof n === "string") return n
+    if (Array.isArray(n)) return n.map(flatten).join(" ")
+    return flatten(n.props?.children ?? n.children)
+  }
+  const sidebarText = flatten(sidebar())
+  for (const expected of ["OpenCode Go Usage", "rolling", "weekly", "monthly"])
+    if (!sidebarText.includes(expected)) throw new Error(`sidebar output missing "${expected}": ${sidebarText}`)
 
   dispose()
 

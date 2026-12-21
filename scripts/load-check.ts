@@ -5,7 +5,7 @@ import { cp, mkdir, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { testRender } from "@opentui/solid"
-import type { jsx } from "@opentui/solid/jsx-runtime"
+import { jsx } from "@opentui/solid/jsx-runtime"
 import { createStore, produce } from "solid-js/store"
 import type { Mode, Sample, Window } from "../usage.ts"
 
@@ -22,7 +22,7 @@ try {
   if (typeof plugin?.setup !== "function") throw new Error("tui.tsx did not export a plugin with setup()")
 
   const now = Date.now()
-  const [state, setState] = createStore({ windows: [] as Window[], mode: "loading" as Mode, samples: [] as Sample[], dbg: false })
+  const [state, setState] = createStore({ windows: [] as Window[], mode: "loading" as Mode, samples: [] as Sample[], lastUpdatedAt: undefined as number | undefined, dbg: false })
   const renders = new Map<string, () => ReturnType<typeof jsx>>()
   const usage = Promise.withResolvers<unknown>()
   const ctx = {
@@ -32,7 +32,11 @@ try {
         return [state, (fn: (d: typeof state) => void) => setState(produce(fn))]
       },
     },
-    client: { experimental: { usage: { limits: () => usage.promise } } },
+    client: { experimental: { usage: { limits: (input?: unknown, options?: { signal: AbortSignal }) => {
+      if (input !== undefined || !(options?.signal instanceof AbortSignal))
+        throw new Error("expected a cancellation signal in request options")
+      return usage.promise
+    } } } },
     ui: {
       slot: ({ append, render }: { append: string; render: () => ReturnType<typeof jsx> }) => {
         renders.set(append, render)
@@ -47,13 +51,15 @@ try {
   const dispose = plugin.setup(ctx)
   try {
     const sidebar = renders.get("sidebar.content")
-    if (!sidebar || !renders.has("prompt.footer.status") || !renders.has("home.footer.status") || renders.size !== 3)
+    const footer = renders.get("prompt.footer.status")
+    if (!sidebar || !footer || !renders.has("home.footer.status") || renders.size !== 3)
       throw new Error("expected sidebar and both footer slots")
 
-    const mounted = await testRender(sidebar, { width: 42, height: 16 })
+    const mounted = await testRender(() => jsx("box", { flexDirection: "column", children: [sidebar(), footer()] }), { width: 42, height: 16 })
     try {
       await mounted.renderOnce()
-      if (!mounted.captureCharFrame().includes("Loading...")) throw new Error("expected loading state before usage arrives")
+      const loading = mounted.captureCharFrame()
+      if (!loading.includes("Loading...") || !loading.includes("GO ⋯")) throw new Error("expected sidebar and footer loading states")
 
       usage.resolve({
         data: {
@@ -64,7 +70,7 @@ try {
           },
         },
       })
-      await usage.promise
+      await new Promise<void>(resolve => setImmediate(resolve))
       await mounted.renderOnce()
       const frame = mounted.captureCharFrame()
       for (const [label, percent] of [["rolling", "4%"], ["weekly", "42%"], ["monthly", "21%"]] as const) {
@@ -72,6 +78,20 @@ try {
           throw new Error(`mounted sidebar missing ${label} ${percent}:\n${frame}`)
       }
       if (frame.includes("Loading...")) throw new Error("sidebar still loading after usage arrived")
+      if (!frame.includes("Updated at")) throw new Error("sidebar missing last successful refresh time")
+      if (!frame.includes("GO r4% · w42% · m21%")) throw new Error(`mounted footer did not update:\n${frame}`)
+
+      setState(produce(d => { delete d.windows[1]!.percent }))
+      await mounted.renderOnce()
+      const partial = mounted.captureCharFrame()
+      if (!partial.includes("weekly —") || !partial.includes("w—") || partial.includes("weekly ["))
+        throw new Error(`missing quota must not render as zero:\n${partial}`)
+
+      setState("mode", "err")
+      await mounted.renderOnce()
+      const stale = mounted.captureCharFrame()
+      if (!stale.includes("stale: last refresh failed") || !stale.includes("Updated at") || !stale.includes("GO ?"))
+        throw new Error(`expected stale sidebar and error footer:\n${stale}`)
     } finally {
       await mounted.dispose()
     }

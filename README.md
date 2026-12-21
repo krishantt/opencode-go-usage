@@ -50,12 +50,18 @@ fetch logging to `~/.cache/opencode/go-usage-debug.log`: raw response
 envelopes, errors with stacks, and toggle events. Off by default and resets
 to off on restart because it logs a couple of lines per poll.
 
-## Status bar placement
+## Placement
 
-`prompt.footer.status` and `home.footer.status` via TUI plugin slots. These
-and `context.client.experimental.usage.limits` are OpenCode v2 internals and
-may change between releases — if the bar goes missing or shows `GO ?`, check
-this repo's issues and your `~/.local/share/opencode/log/opencode.log`.
+The footer indicator uses the `prompt.footer.status` and `home.footer.status`
+TUI plugin slots. The sidebar panel uses `sidebar.content`, with one bar per
+window (`rolling`, `weekly`, `monthly`), reset times, and the same pace
+warnings. Set the plugin option `sidebar` to `false` to keep only the footer
+indicator.
+
+These slots and `context.client.experimental.usage.limits` are OpenCode v2
+internals and may change between releases — if the bar goes missing or shows
+`GO ?`, check this repo's issues and your
+``~/.local/share/opencode/log/opencode.log``.
 
 ## License
 

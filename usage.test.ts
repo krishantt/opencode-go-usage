@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
-import { human, pace, parse } from "./usage.ts"
+import { human, pace, parse, pollUsage, type RefreshResult } from "./usage.ts"
 
 const H = 3.6e6
 const now = 1_700_000_000_000
@@ -25,6 +25,66 @@ test("parse distinguishes a signed-out location from a bad payload", () => {
   assert.equal(parse({ data: {} }), "err")
   assert.equal(parse({ data: { go: {} } }), "err")
   assert.equal(parse(null), "err")
+})
+
+test("parse keeps unknown windows distinct from real zero usage", () => {
+  assert.deepEqual(parse({ data: { go: { rolling: { percent: 0 }, monthly: { percent: "20" } } } }), {
+    windows: [{ percent: 0 }, {}, {}],
+  })
+  assert.deepEqual(parse({ go: { weekly: { limited: true, resetsAt: 123 } } }), {
+    windows: [{}, { resetsAt: 123, limited: true }, {}],
+  })
+  assert.equal(parse({ go: { rolling: { percent: Number.NaN }, weekly: { percent: 102 } } }), "err")
+  assert.equal(parse({ data: undefined }), "err")
+  assert.equal(parse("invalid"), "err")
+})
+
+test("polling times out every refresh and ignores late or disposed responses", async (ctx) => {
+  ctx.mock.timers.enable({ apis: ["setTimeout", "setInterval"] })
+  const calls: { signal: AbortSignal; resolve: (value: unknown) => void }[] = []
+  const updates: RefreshResult[] = []
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve))
+  const dispose = pollUsage(signal => new Promise(resolve => calls.push({ signal, resolve })),
+    result => updates.push(result), { intervalMs: 60, timeoutMs: 10 })
+
+  try {
+    await flush()
+    assert.equal(calls.length, 1)
+    calls[0]!.resolve({ go: { rolling: { percent: 10 } } })
+    await flush()
+    assert.deepEqual(updates.map(r => r.usage), [{ windows: [{ percent: 10 }, {}, {}] }])
+
+    ctx.mock.timers.tick(60)
+    await flush()
+    assert.equal(calls.length, 2)
+    ctx.mock.timers.tick(10)
+    await flush()
+    assert.equal(calls[1]!.signal.aborted, true)
+    assert.equal(updates.at(-1)?.usage, "err")
+
+    ctx.mock.timers.tick(50)
+    await flush()
+    calls[2]!.resolve({ go: { rolling: { percent: 30 } } })
+    await flush()
+    calls[1]!.resolve({ go: { rolling: { percent: 99 } } })
+    await flush()
+    assert.deepEqual(updates.map(r => r.usage), [
+      { windows: [{ percent: 10 }, {}, {}] }, "err", { windows: [{ percent: 30 }, {}, {}] },
+    ])
+
+    ctx.mock.timers.tick(60)
+    await flush()
+    dispose()
+    calls[3]!.resolve({ go: { rolling: { percent: 40 } } })
+    await flush()
+    assert.equal(calls[3]!.signal.aborted, true)
+    assert.equal(updates.length, 3)
+    ctx.mock.timers.tick(120)
+    await flush()
+    assert.equal(calls.length, 4)
+  } finally {
+    dispose()
+  }
 })
 
 test("human formats compact durations", () => {

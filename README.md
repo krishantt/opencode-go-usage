@@ -34,6 +34,7 @@ Per window: `r` rolling (5h), `w` weekly, `m` monthly, as percent consumed.
 | `▲` | window at ≥ 85% — nearly spent |
 | `!` | window currently rate-limited; value shows `→<time>` until reset |
 | `⚠eta/reset` | at your current pace this window hits 100% in *eta*, but only *reset* remains — plan accordingly |
+| `—` | that quota window has no usable reading |
 | `GO ⋯` | first fetch in flight |
 | `GO –` | no usage reported: not signed in to a Console workspace |
 | `GO ?` | fetch failed, hung, or an unexpected payload; see debug below |
@@ -56,7 +57,9 @@ The footer indicator uses the `prompt.footer.status` and `home.footer.status`
 TUI plugin slots. The sidebar panel uses `sidebar.content`, with one bar per
 window (`rolling`, `weekly`, `monthly`), reset times, and the same pace
 warnings. Set the plugin option `sidebar` to `false` to keep only the footer
-indicator.
+indicator. The sidebar shows when the last good reading was fetched and marks it
+stale if a refresh fails. Requests time out after 10 seconds and retry on the
+next scheduled poll.
 
 These slots and `context.client.experimental.usage.limits` are OpenCode v2
 internals and may change between releases — if the bar goes missing or shows

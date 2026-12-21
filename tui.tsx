@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { jsx } from "@opentui/solid/jsx-runtime"
 import { appendFileSync } from "node:fs"
-import { human, parse, pace, type Mode, type Sample, type Window } from "./usage"
+import { human, pace, pollUsage, type Mode, type Sample, type Window } from "./usage"
 
 // debug sink, written when the toggle flag is on
 const DEBUG_LOG = `${process.env.HOME}/.cache/opencode/go-usage-debug.log`
@@ -11,7 +11,7 @@ export default Plugin.define({
   setup(context) {
     // windows: go rolling/weekly/monthly; mode err -> "GO ?", out -> "GO –"
     const [state, update] = context.storage.memory("go-usage", {
-      initial: { windows: [] as Window[], mode: "loading" as Mode, samples: [] as Sample[], dbg: false },
+      initial: { windows: [] as Window[], mode: "loading" as Mode, samples: [] as Sample[], lastUpdatedAt: undefined as number | undefined, dbg: false },
     })
     const dbg = (msg: string) => {
       if (!state.dbg) return
@@ -19,63 +19,63 @@ export default Plugin.define({
     }
 
     // feature-detect: client.experimental.usage.limits, older client.usage.limits
-    const anyClient = context.client as any
-    const call = anyClient?.experimental?.usage?.limits ?? anyClient?.usage?.limits
-
-    const refresh = async () => {
-      if (!call) { update((d) => { d.mode = "err" }); dbg("client method missing"); return }
-      try {
-        const res = await call()
-        dbg(`raw: ${JSON.stringify(res)?.slice(0, 300) ?? String(res)}`)
-        const parsed = parse(res)
-        if (parsed === "err") throw new Error("unexpected usage payload")
-        if (parsed === "out") {
-          dbg("not signed in to a Console workspace")
-          update((d) => { d.mode = "out" })
+    type UsageClient = { limits?: (input?: undefined, options?: { signal: AbortSignal }) => Promise<unknown> }
+    const client = context.client as unknown as { experimental?: { usage?: UsageClient }; usage?: UsageClient }
+    const usage = typeof client?.experimental?.usage?.limits === "function"
+      ? client.experimental.usage
+      : client?.usage
+    const stop = pollUsage(async (signal) => {
+      if (typeof usage?.limits !== "function") throw new Error("Usage client method missing")
+      const response = await usage.limits(undefined, { signal })
+      if (state.dbg && !signal.aborted) dbg(`raw: ${JSON.stringify(response)?.slice(0, 300) ?? String(response)}`)
+      return response
+    }, ({ usage: result, error }) => {
+      if (result === "err") dbg(`error: ${error instanceof Error ? error.stack : error ?? "unexpected usage payload"}`)
+      if (result === "out") dbg("not signed in to a Console workspace")
+      update((d) => {
+        if (result === "err") { d.mode = "err"; return }
+        if (result === "out") {
+          d.mode = "out"
+          d.windows = []
+          d.samples = []
+          d.lastUpdatedAt = undefined
           return
         }
-        update((d) => {
-          d.mode = "ok"
-          d.windows = parsed.windows
-          // memory store predating samples (hot reload) and fetch errors both land here
-          d.samples = (d.samples ?? []).concat({ t: Date.now(), p: d.windows.map((w: Window) => w.percent ?? 0) })
-          const cutoff = Date.now() - 6 * 3.6e6
-          d.samples = d.samples.filter((s: Sample) => s.t > cutoff).slice(-400)
-        })
-      }
-      catch (e) {
-        dbg(`error: ${e instanceof Error ? e.stack : String(e)}`)
-        update((d) => {
-          d.mode = "err"
-        })
-      }
+        const now = Date.now()
+        d.mode = "ok"
+        d.windows = result.windows
+        d.lastUpdatedAt = now
+        const sample: Sample = { t: now, p: result.windows.map(w => w.percent) }
+        d.samples = (d.samples ?? []).concat(sample).filter(s => s.t > now - 6 * 3.6e6).slice(-400)
+      })
+    })
+
+    const windowPace = (w: Window, index: number) => {
+      if (w.percent === undefined) return ""
+      return pace(state.samples.flatMap(({ t, p }) => {
+        const value = p[index]
+        return value === undefined ? [] : [{ t, p: value }]
+      }), w.resetsAt, Date.now())
     }
-    refresh()
-    // a fetch that hangs must not blank the status bar forever
-    const failTimer = setTimeout(() => {
-      if (state.mode === "loading") update((d) => { d.mode = "err" })
-    }, 10_000)
-    const timer = setInterval(refresh, 60_000)
 
     // no JSX syntax: OpenCode's solid transform skips node_modules, and Bun's
     // default JSX would import react, so call the solid runtime directly.
-    const render = () => {
-      if (state.mode === "err")
-        return jsx("text", { fg: context.theme.text.muted, children: "GO ?" })
-      if (state.mode === "out")
-        return jsx("text", { fg: context.theme.text.muted, children: "GO –" })
-      if (state.windows.length === 0)
-        return jsx("text", { fg: context.theme.text.muted, children: "GO ⋯" })
+    const footerText = () => {
+      if (state.mode === "err") return "GO ?"
+      if (state.mode === "out") return "GO –"
+      if (state.windows.length === 0) return "GO ⋯"
       const parts = state.windows.map((w: Window, i: number) => {
-        const pct = Math.round(w.percent ?? 0)
-        // glyph prefix stands in for color: ! = rate-limited, ▲ = nearly spent
-        const mark = w.limited ? "!" : pct >= 85 ? "▲" : ""
-        const reset = w.limited ? `→${human((w.resetsAt ?? 0) - Date.now())}` : ""
-        const warn = pace(state.samples.map((s: Sample) => ({ t: s.t, p: s.p[i] ?? 0 })), w.resetsAt, Date.now())
-        return `${mark}${["r", "w", "m"][i]}${pct}%${reset}${warn}`
+        const pct = w.percent === undefined ? undefined : Math.round(w.percent)
+        const mark = w.limited ? "!" : (pct ?? 0) >= 85 ? "▲" : ""
+        const reset = w.limited && w.resetsAt ? `→${human(w.resetsAt - Date.now())}` : ""
+        return `${mark}${["r", "w", "m"][i]}${pct === undefined ? "—" : `${pct}%`}${reset}${windowPace(w, i)}`
       })
-      return jsx("text", { fg: context.theme.text.muted, children: `GO ${parts.join(" · ")}` })
+      return `GO ${parts.join(" · ")}`
     }
+    const render = () => jsx("text", {
+      get fg() { return context.theme.text.muted },
+      get children() { return footerText() },
+    })
 
     // Sidebar TUI: full usage panel, keeping the compact footer indicator too.
     const muted = context.theme.text.muted
@@ -92,17 +92,21 @@ export default Plugin.define({
       rows.push(jsx("text", { fg: base, children: "OpenCode Go Usage" }))
       const pushWindows = (stale: boolean) => {
         state.windows.forEach((w: Window, i: number) => {
-          const pct = Math.round(w.percent ?? 0)
+          const pct = w.percent === undefined ? undefined : Math.round(w.percent)
           const label = ["rolling", "weekly", "monthly"][i] ?? `w${i}`
-          const mark = w.limited ? "! " : pct >= 85 ? "▲ " : ""
+          const mark = w.limited ? "! " : (pct ?? 0) >= 85 ? "▲ " : ""
           const reset = w.limited
-            ? `limited · resets in ${human((w.resetsAt ?? 0) - Date.now())}`
+            ? w.resetsAt ? `limited · resets in ${human(w.resetsAt - Date.now())}` : "limited"
             : w.resetsAt ? `resets in ${human(w.resetsAt - Date.now())}` : ""
-          const warn = pace(state.samples.map((s: Sample) => ({ t: s.t, p: s.p[i] ?? 0 })), w.resetsAt, Date.now())
-          rows.push(jsx("text", { fg: w.limited ? destructive : primary, children: `${mark}${label} [${bar(pct)}] ${pct}%` }))
+          const warn = windowPace(w, i)
+          rows.push(jsx("text", { fg: w.limited ? destructive : primary, children: `${mark}${label} ${pct === undefined ? "—" : `[${bar(pct)}] ${pct}%`}` }))
           if (reset || warn)
             rows.push(jsx("text", { fg: muted, children: `${reset}${warn}` }))
         })
+        if (state.lastUpdatedAt !== undefined) {
+          const time = new Date(state.lastUpdatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          rows.push(jsx("text", { fg: muted, children: `Updated at ${time}` }))
+        }
         if (stale) rows.push(jsx("text", { fg: muted, children: "stale: last refresh failed" }))
       }
       if (state.mode === "loading")
@@ -145,6 +149,6 @@ export default Plugin.define({
       ],
       bindings: ["go-usage.debug"],
     }))
-    return () => { clearInterval(timer); clearTimeout(failTimer); offSidebar(); offPromptFooter(); offHomeFooter() }
+    return () => { stop(); offSidebar(); offPromptFooter(); offHomeFooter() }
   },
 })

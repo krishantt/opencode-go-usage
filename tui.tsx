@@ -87,7 +87,7 @@ export default Plugin.define({
       const filled = Math.round(p * size / 100)
       return "█".repeat(filled) + "░".repeat(size - filled)
     }
-    const renderSidebar = () => {
+    const sidebarRows = () => {
       const rows: ReturnType<typeof jsx>[] = []
       rows.push(jsx("text", { fg: base, children: "OpenCode Go Usage" }))
       const pushWindows = (stale: boolean) => {
@@ -113,8 +113,13 @@ export default Plugin.define({
         if (state.windows.length === 0) rows.push(jsx("text", { fg: muted, children: "Usage unavailable" }))
         else pushWindows(true)
       } else pushWindows(false)
-      return jsx("box", { width: "100%", flexDirection: "column", gap: 0, children: rows })
+      return rows
     }
+    const renderSidebar = () => jsx("box", {
+      width: "100%", flexDirection: "column", gap: 0,
+      // OpenCode mounts slot components once; make the children track the store.
+      get children() { return sidebarRows() },
+    })
     const offSidebar = context.options?.sidebar === false
       ? () => {}
       : context.ui.slot({ append: "sidebar.content", render: renderSidebar })

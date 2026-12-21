@@ -4,6 +4,10 @@
 import { cp, mkdir, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { testRender } from "@opentui/solid"
+import type { jsx } from "@opentui/solid/jsx-runtime"
+import { createStore, produce } from "solid-js/store"
+import type { Mode, Sample, Window } from "../usage.ts"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 const pkg = join(root, "node_modules", ".load-check", "@krishantt", "opencode-go-usage")
@@ -18,57 +22,63 @@ try {
   if (typeof plugin?.setup !== "function") throw new Error("tui.tsx did not export a plugin with setup()")
 
   const now = Date.now()
-  const state = { windows: [], mode: "loading", samples: [], dbg: false }
-  const renders: unknown[] = []
+  const [state, setState] = createStore({ windows: [] as Window[], mode: "loading" as Mode, samples: [] as Sample[], dbg: false })
+  const renders = new Map<string, () => ReturnType<typeof jsx>>()
+  const usage = Promise.withResolvers<unknown>()
   const ctx = {
     storage: {
-      memory: (_name: string, { initial }: { initial: object }) => {
-        Object.assign(state, initial)
-        return [state, (fn: (d: typeof state) => void) => fn(state)]
+      memory: (_name: string, { initial }: { initial: typeof state }) => {
+        setState(initial)
+        return [state, (fn: (d: typeof state) => void) => setState(produce(fn))]
       },
     },
-    client: {
-      experimental: {
-        usage: {
-          limits: async () => ({
-            data: {
-              go: {
-                rolling: { percent: 4, limited: false, resetsAt: now + 5 * 3.6e6 },
-                weekly: { percent: 42, limited: false, resetsAt: now + 48 * 3.6e6 },
-                monthly: { percent: 21, limited: false, resetsAt: now + 18 * 864e5 },
-              },
-            },
-          }),
-        },
+    client: { experimental: { usage: { limits: () => usage.promise } } },
+    ui: {
+      slot: ({ append, render }: { append: string; render: () => ReturnType<typeof jsx> }) => {
+        renders.set(append, render)
+        return () => { renders.delete(append) }
       },
+      toast: { show() {} },
     },
-    ui: { slot: ({ render }: { render: unknown }) => { renders.push(render); return () => {} }, toast: { show() {} } },
     keymap: { layer() {} },
     theme: { text: { base: "white", muted: "gray", action: { primary: { base: "blue" }, destructive: { base: "red" } } } },
   }
 
   const dispose = plugin.setup(ctx)
-  await new Promise((resolve) => setTimeout(resolve, 50))
+  try {
+    const sidebar = renders.get("sidebar.content")
+    if (!sidebar || !renders.has("prompt.footer.status") || !renders.has("home.footer.status") || renders.size !== 3)
+      throw new Error("expected sidebar and both footer slots")
 
-  if (renders.length !== 3) throw new Error(`expected 3 slots (sidebar + 2 status), got ${renders.length}`)
-  if (state.mode !== "ok") throw new Error(`expected mode ok, got ${state.mode}`)
-  if (state.windows.length !== 3) throw new Error("windows were not populated from the envelope")
-  const percents = state.windows.map((w: { percent: number }) => w.percent).join(",")
-  if (percents !== "4,42,21") throw new Error(`unexpected percents: ${percents}`)
+    const mounted = await testRender(sidebar, { width: 42, height: 16 })
+    try {
+      await mounted.renderOnce()
+      if (!mounted.captureCharFrame().includes("Loading...")) throw new Error("expected loading state before usage arrives")
 
-  // the sidebar render is the first registered slot; it must draw the bars
-  const sidebar = renders[0] as () => unknown
-  const flatten = (n: any): string => {
-    if (n == null) return ""
-    if (typeof n === "string") return n
-    if (Array.isArray(n)) return n.map(flatten).join(" ")
-    return flatten(n.props?.children ?? n.children)
+      usage.resolve({
+        data: {
+          go: {
+            rolling: { percent: 4, limited: false, resetsAt: now + 5 * 3.6e6 },
+            weekly: { percent: 42, limited: false, resetsAt: now + 48 * 3.6e6 },
+            monthly: { percent: 21, limited: false, resetsAt: now + 18 * 864e5 },
+          },
+        },
+      })
+      await usage.promise
+      await mounted.renderOnce()
+      const frame = mounted.captureCharFrame()
+      for (const [label, percent] of [["rolling", "4%"], ["weekly", "42%"], ["monthly", "21%"]] as const) {
+        if (!frame.split("\n").some(line => line.includes(label) && line.includes(percent)))
+          throw new Error(`mounted sidebar missing ${label} ${percent}:\n${frame}`)
+      }
+      if (frame.includes("Loading...")) throw new Error("sidebar still loading after usage arrived")
+    } finally {
+      await mounted.dispose()
+    }
+  } finally {
+    dispose()
   }
-  const sidebarText = flatten(sidebar())
-  for (const expected of ["OpenCode Go Usage", "rolling", "weekly", "monthly"])
-    if (!sidebarText.includes(expected)) throw new Error(`sidebar output missing "${expected}": ${sidebarText}`)
-
-  dispose()
+  if (Array.from(renders.keys()).length !== 0) throw new Error("slots were not unregistered")
 
   // the API-key-only shape: 200 with data:null must read as signed-out, not failed
   const disposeOut = plugin.setup({

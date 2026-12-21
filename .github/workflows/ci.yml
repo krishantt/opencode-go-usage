@@ -21,4 +21,4 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: bun scripts/load-check.ts
+      - run: bun --conditions=browser scripts/load-check.ts
